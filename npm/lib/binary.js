@@ -4,7 +4,6 @@ const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const { execFileSync } = require('child_process');
 
 const pkg = require('../package.json');
 
@@ -134,6 +133,111 @@ function extractTarGz(buffer, targetBinaryName) {
   throw new Error(`Binary ${targetBinaryName} not found in archive`);
 }
 
+function assertZipRange(buffer, offset, length, what) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > buffer.length) {
+    throw new Error(`Corrupt zip archive: truncated ${what}`);
+  }
+}
+
+function zipBaseName(name) {
+  return name.split(/[\\/]/).pop();
+}
+
+function endOfCentralDirectory(buffer) {
+  if (buffer.length < 22) {
+    throw new Error('Corrupt zip archive: too short');
+  }
+  const minOffset = Math.max(0, buffer.length - 22 - 0xffff);
+  for (let offset = buffer.length - 22; offset >= minOffset; offset--) {
+    if (buffer.readUInt32LE(offset) === 0x06054b50) {
+      return offset;
+    }
+  }
+  throw new Error('Corrupt zip archive: end of central directory not found');
+}
+
+// ZIP extraction is implemented here rather than delegated to PowerShell:
+// Expand-Archive is not part of Windows itself, and its behavior depends on
+// which PowerShell/.NET installation is present. The archive is already
+// verified against checksums.txt before this parser sees it, and only the
+// release binary is extracted — archive member paths are never written to
+// the filesystem.
+function extractZip(buffer, targetBinaryName) {
+  const eocdOffset = endOfCentralDirectory(buffer);
+  const entryCount = buffer.readUInt16LE(eocdOffset + 10);
+  const centralSize = buffer.readUInt32LE(eocdOffset + 12);
+  const centralOffset = buffer.readUInt32LE(eocdOffset + 16);
+  if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
+    throw new Error('Unsupported zip archive: ZIP64 format');
+  }
+  assertZipRange(buffer, centralOffset, centralSize, 'central directory');
+
+  let selected = null;
+  let offset = centralOffset;
+  const centralEnd = centralOffset + centralSize;
+  for (let i = 0; i < entryCount; i++) {
+    if (offset + 46 > centralEnd) {
+      throw new Error('Corrupt zip archive: truncated central directory entry');
+    }
+    if (buffer.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('Corrupt zip archive: invalid central directory entry');
+    }
+
+    const compression = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const localHeaderOffset = buffer.readUInt32LE(offset + 42);
+    const nameStart = offset + 46;
+    const nameEnd = nameStart + nameLength;
+    if (nameEnd + extraLength + commentLength > centralEnd) {
+      throw new Error('Corrupt zip archive: truncated central directory name');
+    }
+    const name = buffer.subarray(nameStart, nameEnd).toString('utf8');
+
+    if (!selected && (name === targetBinaryName || zipBaseName(name) === targetBinaryName)) {
+      if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+        throw new Error('Unsupported zip archive: ZIP64 entry');
+      }
+      selected = { name, compression, compressedSize, uncompressedSize, localHeaderOffset };
+    }
+    offset = nameEnd + extraLength + commentLength;
+  }
+
+  if (!selected) {
+    throw new Error(`Binary ${targetBinaryName} not found in archive`);
+  }
+
+  assertZipRange(buffer, selected.localHeaderOffset, 30, 'local file header');
+  if (buffer.readUInt32LE(selected.localHeaderOffset) !== 0x04034b50) {
+    throw new Error('Corrupt zip archive: invalid local file header');
+  }
+  const localNameLength = buffer.readUInt16LE(selected.localHeaderOffset + 26);
+  const localExtraLength = buffer.readUInt16LE(selected.localHeaderOffset + 28);
+  const dataOffset = selected.localHeaderOffset + 30 + localNameLength + localExtraLength;
+  assertZipRange(buffer, dataOffset, selected.compressedSize, `compressed data for ${selected.name}`);
+  const compressed = buffer.subarray(dataOffset, dataOffset + selected.compressedSize);
+
+  let data;
+  if (selected.compression === 0) {
+    data = compressed;
+  } else if (selected.compression === 8) {
+    try {
+      data = zlib.inflateRawSync(compressed);
+    } catch (err) {
+      throw new Error(`Corrupt zip archive: cannot inflate ${selected.name}: ${err.message}`);
+    }
+  } else {
+    throw new Error(`Unsupported zip compression method ${selected.compression} for ${selected.name}`);
+  }
+  if (data.length !== selected.uncompressedSize) {
+    throw new Error(`Corrupt zip archive: ${selected.name} expanded to ${data.length} bytes, want ${selected.uncompressedSize}`);
+  }
+  return data;
+}
+
 // Atomic install: write to a unique temp file next to the target (PID +
 // random suffix, so concurrent installs of the same version never share a
 // path), then rename so a partial download never becomes the cached
@@ -178,29 +282,10 @@ async function getBinaryPath() {
   const checksumsTxt = await downloadFile(`${releaseBase}/checksums.txt`);
   verifyChecksum(archiveBuf, checksumsTxt, archiveName);
 
-  if (ext === 'tar.gz') {
-    const binData = extractTarGz(archiveBuf, binName);
-    installBinary(binData, cachedBin, platform);
-  } else {
-    // Windows zip handling. Paths are interpolated into a PowerShell
-    // command string, so single quotes are doubled (PowerShell's escape)
-    // and -LiteralPath/-DestinationPath keep wildcards out; the archive is
-    // extracted into a private temp directory so an interrupted run never
-    // leaves a partial file at cachedBin, which the next run would trust.
-    const psQuote = (s) => s.replace(/'/g, "''");
-    const tempDir = path.join(cacheDir, `.extract-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
-    const tempZip = path.join(tempDir, archiveName);
-    try {
-      fs.mkdirSync(tempDir, { recursive: true });
-      fs.writeFileSync(tempZip, archiveBuf);
-      execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-command',
-        `Expand-Archive -LiteralPath '${psQuote(tempZip)}' -DestinationPath '${psQuote(tempDir)}' -Force`]);
-      const binData = fs.readFileSync(path.join(tempDir, binName));
-      installBinary(binData, cachedBin, platform);
-    } finally {
-      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
-    }
-  }
+  const binData = ext === 'tar.gz'
+    ? extractTarGz(archiveBuf, binName)
+    : extractZip(archiveBuf, binName);
+  installBinary(binData, cachedBin, platform);
 
   return cachedBin;
 }
@@ -209,6 +294,7 @@ module.exports = {
   getBinaryPath,
   getPlatformInfo,
   extractTarGz,
+  extractZip,
   isValidVersion,
   verifyChecksum,
   sha256,
