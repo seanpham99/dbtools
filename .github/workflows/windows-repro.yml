@@ -11,13 +11,21 @@ jobs:
   npm-smoke:
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
-      - name: Install published npm wrapper
-        run: npm install -g dbtools-cli@0.9.4
-      - name: Run published wrapper
-        run: dbtools --version
+      - name: Install the npm wrapper from this revision
+        shell: pwsh
+        run: |
+          npm pack ./npm | Out-Null
+          $tarball = Get-ChildItem .\dbtools-cli-*.tgz | Select-Object -First 1
+          npm install -g $tarball.FullName
+      - name: Run the wrapper through the Windows zip path
+        shell: pwsh
+        run: |
+          $env:DBTOOLS_VERSION = '0.9.4'
+          dbtools --version
 
   go-smoke:
     runs-on: windows-latest

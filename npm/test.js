@@ -2,7 +2,7 @@ const assert = require('assert');
 const path = require('path');
 const zlib = require('zlib');
 const { execSync } = require('child_process');
-const { getPlatformInfo, extractTarGz, isValidVersion, verifyChecksum, sha256 } = require('./lib/binary.js');
+const { getPlatformInfo, extractTarGz, extractZip, isValidVersion, verifyChecksum, sha256 } = require('./lib/binary.js');
 
 console.log('Testing dbtools-cli installer package...');
 
@@ -34,6 +34,45 @@ const mockArchive = createMockTarGz('dbtools', 'binary-content-mock');
 const extracted = extractTarGz(mockArchive, 'dbtools');
 assert.strictEqual(extracted.toString(), 'binary-content-mock');
 console.log('✓ extractTarGz successfully extracted binary from mock archive');
+
+function createMockZip(filename, content) {
+  const name = Buffer.from(filename, 'utf8');
+  const data = Buffer.from(content, 'utf8');
+  const compressed = zlib.deflateRawSync(data);
+
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(name.length, 26);
+
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(name.length, 28);
+  central.writeUInt32LE(0, 42);
+
+  const centralOffset = local.length + name.length + compressed.length;
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + name.length, 12);
+  end.writeUInt32LE(centralOffset, 16);
+
+  return Buffer.concat([local, name, compressed, central, name, end]);
+}
+
+const mockZip = createMockZip('dbtools.exe', 'windows-binary-content-mock');
+const extractedZip = extractZip(mockZip, 'dbtools.exe');
+assert.strictEqual(extractedZip.toString(), 'windows-binary-content-mock');
+console.log('✓ extractZip successfully extracted binary from mock archive');
 
 // 3. Test version validation
 assert(isValidVersion('1.2.3'), 'semver should be valid');
