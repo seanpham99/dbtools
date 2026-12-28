@@ -38,13 +38,13 @@ jobs:
           New-Item -ItemType Directory -Path $tmp | Out-Null
           Set-Location $tmp
           & "$root\dbtools.exe" init
-          @'
-          migrations_dir = "migrations"
-
-          [targets.local]
-          url_env = "DBTOOLS_LOCAL_URL"
-          engine = "sqlite"
-          '@ | Set-Content dbtools.toml
+          @(
+            'migrations_dir = "migrations"'
+            ''
+            '[targets.local]'
+            'url_env = "DBTOOLS_LOCAL_URL"'
+            'engine = "sqlite"'
+          ) -join "`n" | Set-Content dbtools.toml
           $env:DBTOOLS_LOCAL_URL = "sqlite://dev.db"
           & "$root\dbtools.exe" new create_widgets
           $migration = Get-ChildItem migrations\*create_widgets.up.sql | Select-Object -First 1
