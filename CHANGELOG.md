@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.9.5](https://github.com/seanpham99/dbtools/compare/v0.9.4...v0.9.5) (2026-12-28)
+
+
+### Bug Fixes
+
+* **npm:** extract Windows binary without PowerShell ([#137](https://github.com/seanpham99/dbtools/issues/137)) ([ef77e8a](https://github.com/seanpham99/dbtools/commit/ef77e8a1ae87b9a7fc69e9b6fe36893f7d557a7a))
+
 ## [0.9.4](https://github.com/seanpham99/dbtools/compare/v0.9.3...v0.9.4) (2026-11-27)
 
 
