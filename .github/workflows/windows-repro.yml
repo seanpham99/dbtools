@@ -2,7 +2,7 @@ name: Windows repro
 on:
   push:
     branches:
-      - 'devin/*windows-repro'
+      - 'devin/**'
 
 permissions:
   contents: read
