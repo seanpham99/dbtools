@@ -1,0 +1,62 @@
+name: Windows repro
+on:
+  push:
+    branches:
+      - 'devin/*windows-repro'
+
+permissions:
+  contents: read
+
+jobs:
+  npm-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Install published npm wrapper
+        run: npm install -g dbtools-cli@0.9.4
+      - name: Run published wrapper
+        run: dbtools --version
+
+  go-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.6'
+      - name: Build
+        run: go build -o dbtools.exe .
+      - name: Version
+        run: .\dbtools.exe --version
+      - name: SQLite CLI smoke
+        shell: pwsh
+        run: |
+          $root = Get-Location
+          $tmp = Join-Path $env:TEMP ("dbtools-win-smoke-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          Set-Location $tmp
+          & "$root\dbtools.exe" init
+          @'
+          migrations_dir = "migrations"
+
+          [targets.local]
+          url_env = "DBTOOLS_LOCAL_URL"
+          engine = "sqlite"
+          '@ | Set-Content dbtools.toml
+          $env:DBTOOLS_LOCAL_URL = "sqlite://dev.db"
+          & "$root\dbtools.exe" new create_widgets
+          $migration = Get-ChildItem migrations\*create_widgets.up.sql | Select-Object -First 1
+          'CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT NOT NULL);' | Set-Content $migration.FullName
+          & "$root\dbtools.exe" up
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root\dbtools.exe" status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root\dbtools.exe" verify local
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root\dbtools.exe" reset --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Go unit tests
+        run: go test ./...
+        continue-on-error: true
